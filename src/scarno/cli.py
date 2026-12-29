@@ -47,6 +47,12 @@ from scarno.analysers.javascript import JavascriptAnalyser  # noqa: F401
 from scarno.analysers.python import PythonAnalyser  # noqa: F401
 from scarno.core import detector, registry
 from scarno.core.base_analyser import BaseAnalyser
+from scarno.core.discovery import (
+    GITIGNORED_ONLY_REASON,
+    GitignoreMode,
+    consolidate_audit_lines,
+    sanitise_exclude_globs,
+)
 from scarno.core.test_scope import sanitise_test_paths
 from scarno.models import (
     CANONICAL_ECOSYSTEMS,
@@ -61,7 +67,10 @@ from scarno.models import (
 )
 from scarno.reporters.json_reporter import JsonReporter
 from scarno.reporters.markdown_reporter import MarkdownReporter
-from scarno.reporters.sarif_reporter import SarifReporter
+from scarno.reporters.sarif_reporter import (
+    SarifReporter,
+    sanitise_sarif_path_prefix,
+)
 from scarno.reporters.text_reporter import TextReporter
 from scarno.security import (
     PathEscapeError,
@@ -108,8 +117,10 @@ class _RunOptions:
     # language.  Values are canonical ecosystem strings (``"pypi"`` / ``"npm"``
     # / etc.), validated against ``CANONICAL_ECOSYSTEMS`` at parse time.
     language_filter: tuple[str, ...] = ()
-    # REQ-3 — when False, skip .gitignore filtering during source discovery.
-    use_gitignore: bool = True
+    # FR-278 — how classification treats gitignored files. argv only.
+    gitignore: GitignoreMode = GitignoreMode.UNCERTAIN
+    # SEC-NEW-79 — operator --exclude globs (already sanitised). argv only.
+    operator_excludes: tuple[str, ...] = ()
     # REQ-17 — drop test-scoped deps and skip test source files.
     exclude_tests: bool = False
     # REQ-17 — operator-supplied test-path globs (already sanitised).
@@ -131,6 +142,11 @@ class _RunOptions:
     # --fail-on-severity (off by default — remote findings are
     # advisory unless the operator opts in). Argv-only.
     fail_on_remote_severity: bool = False
+    # Escalate SUPPRESSED findings into exit code 3. Off by default so
+    # suppression keeps working for the operator's own repository; on,
+    # for scanning a tree you do not control, where the suppression
+    # itself is attacker-supplied. Argv-only.
+    fail_on_suppressed_severity: bool = False
     # REQ-24 / FR-256 — repeatable --index ECOSYSTEM=URL strings,
     # parsed by IndexConfigResolver. Empty = no CLI-supplied indexes.
     cli_indexes: tuple[str, ...] = ()
@@ -139,6 +155,9 @@ class _RunOptions:
     private_index_hosts: tuple[str, ...] = ()
     # REQ-24 — argv-only --native-tls (truststore-backed SSL context).
     native_tls: bool = False
+    # FR-281 — repository-relative path of the analysed directory, prepended
+    # to SARIF artifact URIs (already sanitised). "" = repository root.
+    sarif_path_prefix: str = ""
 
 
 def _echo_err(message: str) -> None:
@@ -299,7 +318,7 @@ def _merge_results(
     )
 
 
-def _render(result: AnalysisResult, fmt: str) -> str:
+def _render(result: AnalysisResult, fmt: str, *, sarif_path_prefix: str = "") -> str:
     if fmt == "json":
         return JsonReporter().render(result)
     if fmt == "text":
@@ -307,7 +326,7 @@ def _render(result: AnalysisResult, fmt: str) -> str:
     if fmt in ("markdown", "md"):
         return MarkdownReporter().render(result)
     if fmt == "sarif":
-        return SarifReporter().render(result)
+        return SarifReporter(path_prefix=sarif_path_prefix).render(result)
     raise _CliError(
         f"Unknown --format value: {fmt!r} "
         f"(expected one of: text, json, markdown, sarif)"
@@ -453,11 +472,25 @@ def _read_pom_xml_name(path: Path) -> str | None:
     import re as _re
     # Prefer the human-readable <name>; fall back to <artifactId>.
     # Strip Maven namespaces so we don't have to commit to a parser.
-    name_match = _re.search(r"<name>\s*([^<]+?)\s*</name>", text)
+    #
+    # ReDoS defence (CWE-1333): these patterns must stay unambiguous.
+    # The earlier form ``<name>\s*([^<]+?)\s*</name>`` let the leading
+    # \s*, the lazy [^<]+? and the trailing \s* all match the SAME
+    # whitespace characters, so a <name> token never closed before EOF
+    # (e.g. inside an XML comment) drove ~O(n^3) backtracking over an
+    # attacker-controlled whitespace run — 400 bytes already cost 30 ms,
+    # so the 1 MiB _safe_read_text budget hung the process indefinitely.
+    # The capture is now a single possessive run of non-'<' characters:
+    # nothing else in the pattern can match those bytes, and '<' is
+    # excluded from the class, so no backtracking is possible and the
+    # match is linear in the file size (1 MiB ≈ 0.3 ms). The trailing
+    # .strip() below reproduces exactly what the old edge \s* groups
+    # trimmed, so accepted input and returned names are unchanged.
+    name_match = _re.search(r"<name>([^<]++)</name>", text)
     if name_match and name_match.group(1).strip():
         return name_match.group(1).strip()
     art_match = _re.search(
-        r"<artifactId>\s*([^<]+?)\s*</artifactId>", text,
+        r"<artifactId>([^<]++)</artifactId>", text,
     )
     if art_match and art_match.group(1).strip():
         return art_match.group(1).strip()
@@ -549,6 +582,7 @@ def _exit_code_for(
     fail_on_severity: FindingSeverity | None,
     *,
     fail_on_remote_severity: bool = False,
+    fail_on_suppressed_severity: bool = False,
 ) -> int:
     # Exit 3 — findings at or above the requested severity.
     threshold = fail_on_severity or FindingSeverity.HIGH
@@ -560,7 +594,7 @@ def _exit_code_for(
     # ABI verdict derived from them is potentially fabricated;
     # gate-by-default would let an attacker manipulate CI passes.
     def _gates_exit_three(f: "Finding") -> bool:
-        if f.suppressed:
+        if f.suppressed and not fail_on_suppressed_severity:
             return False
         if _SEVERITY_ORDER[f.severity] < threshold_rank:
             return False
@@ -654,7 +688,8 @@ def _run(opts: _RunOptions) -> int:
 
     analysers = registry.analysers_for(runnable_types)
     for a in analysers:
-        a.use_gitignore = opts.use_gitignore
+        a.gitignore = opts.gitignore
+        a.operator_excludes = opts.operator_excludes
         a.exclude_tests = opts.exclude_tests
         a.test_paths = opts.test_paths
         a.exclude_dev = opts.exclude_dev
@@ -677,7 +712,11 @@ def _run(opts: _RunOptions) -> int:
     # This runs as a cross-cutting pass regardless of detected languages
     # so CDN-only projects (no package.json) still surface dependencies.
     from scarno.analysers.html_scanner import scan_html_templates
-    html = scan_html_templates(str(project_path))
+    html = scan_html_templates(
+        str(project_path),
+        gitignore=opts.gitignore,
+        operator_excludes=opts.operator_excludes,
+    )
     merged.errors.extend(html.errors)
     merged.findings.extend(html.findings)
     declared_names = {d.name for d in merged.dependencies}
@@ -700,6 +739,27 @@ def _run(opts: _RunOptions) -> int:
                     ecosystem="npm",
                 )
             )
+    # FR-278 — loaded only by gitignored templates (default mode). The
+    # tracked pass above ran first, so a tracked template still wins.
+    for html_dep in html.ignored_only_dependencies:
+        if html_dep.name not in declared_names:
+            declared_names.add(html_dep.name)
+            merged.dependencies.append(
+                Dependency(
+                    name=html_dep.name,
+                    version=html_dep.version,
+                    status=DependencyStatus.UNCERTAIN,
+                    reason=GITIGNORED_ONLY_REASON,
+                    entry_points=[],
+                    entry_points_used=0,
+                    entry_points_total=0,
+                    source=f"{html_dep.source_file}:{html_dep.source_type}",
+                    ecosystem="npm",
+                )
+            )
+    # PRV-008 — every walk reports its own audit counts; the run reports
+    # one line of each.
+    merged.errors[:] = consolidate_audit_lines(merged.errors)
 
     if unrunnable_types:
         for lang in unrunnable_types:
@@ -739,7 +799,9 @@ def _run(opts: _RunOptions) -> int:
     visible_result = _apply_show_suppressed(merged, opts.show_suppressed)
     result = merged
 
-    rendered = _render(visible_result, opts.format)
+    rendered = _render(
+        visible_result, opts.format, sarif_path_prefix=opts.sarif_path_prefix
+    )
 
     # Resolve the effective output target. When --output is omitted AND
     # --format is markdown (the new default), auto-derive a path of the
@@ -771,6 +833,7 @@ def _run(opts: _RunOptions) -> int:
         result,
         opts.fail_on_severity,
         fail_on_remote_severity=opts.fail_on_remote_severity,
+        fail_on_suppressed_severity=opts.fail_on_suppressed_severity,
     )
 
 
@@ -822,7 +885,8 @@ def run_analysis(
         fail_on_severity=opts.fail_on_severity,
         show_suppressed=opts.show_suppressed,
         language_filter=opts.language_filter,
-        use_gitignore=opts.use_gitignore,
+        gitignore=opts.gitignore,
+        operator_excludes=opts.operator_excludes,
         exclude_tests=opts.exclude_tests,
         test_paths=opts.test_paths,
         exclude_dev=opts.exclude_dev,
@@ -847,12 +911,14 @@ def run_analysis(
     ]
     analysers = registry.analysers_for(runnable_types)
     for a in analysers:
-        a.use_gitignore = fresh_opts.use_gitignore
+        a.gitignore = fresh_opts.gitignore
+        a.operator_excludes = fresh_opts.operator_excludes
         a.exclude_tests = fresh_opts.exclude_tests
         a.test_paths = fresh_opts.test_paths
         a.exclude_dev = fresh_opts.exclude_dev
     sub_results = [a.analyse(str(project_path)) for a in analysers]
     merged = _merge_results(project_path, project_types, sub_results)
+    merged.errors[:] = consolidate_audit_lines(merged.errors)
     merged = _propagate_in_use_through_graph(merged)
     visible = _apply_show_suppressed(merged, fresh_opts.show_suppressed)
     return _render(visible, output_format)
@@ -905,7 +971,49 @@ def main(
     no_gitignore: bool = typer.Option(
         False,
         "--no-gitignore",
-        help="Disable .gitignore filtering during source file discovery.",
+        help=(
+            "Count gitignored files like any other during dependency "
+            "classification. Same as --gitignore include."
+        ),
+    ),
+    # FR-278 / SEC-NEW-79 — every analyser's source walk honours these
+    # (docs/plans/gitignore-consistent-discovery.md, steps 3–8). Argv only:
+    # never read from the analysed tree.
+    gitignore: str | None = typer.Option(
+        None,
+        "--gitignore",
+        help=(
+            "How dependency classification treats gitignored files: "
+            "uncertain (default; a dep used only there is UNCERTAIN), "
+            "include (count them), exclude (ignore them). Security rules "
+            "always scan gitignored files."
+        ),
+        case_sensitive=False,
+    ),
+    exclude: list[str] | None = typer.Option(
+        None,
+        "--exclude",
+        help=(
+            "Glob (relative to project root) removed from every source "
+            "scan, security rules included. Repeatable. A pattern matching "
+            "a directory excludes everything under it. Files that declare "
+            "dependencies (requirements, pom.xml, package.json, .csproj …) "
+            "are still read. fnmatch semantics, as --test-paths: '*' also "
+            "matches '/'. Max 64 patterns × 256 bytes; no '..' segments; "
+            "POSIX '/' only."
+        ),
+    ),
+    sarif_path_prefix: str | None = typer.Option(
+        None,
+        "--sarif-path-prefix",
+        help=(
+            "SARIF only. The analysed directory's path relative to the "
+            "repository root, prepended to every file path in the report. "
+            "GitHub Code Scanning reads SARIF paths as relative to the "
+            "repository root, so set this when analysing a subdirectory "
+            "(e.g. --sarif-path-prefix services/api). Relative, '/' or '\\' "
+            "separators, no '..' segments."
+        ),
     ),
     language: list[str] | None = typer.Option(
         None,
@@ -972,6 +1080,20 @@ def main(
             "fetch each artefact from the top-2 priority indexes and "
             "compare bytes; mismatch → TS-INTEGRITY-MISMATCH (HIGH). "
             "Doubles fetch volume. Argv-only. Requires --allow-remote-fetch."
+        ),
+    ),
+    fail_on_suppressed_severity: bool = typer.Option(
+        False,
+        "--fail-on-suppressed-severity",
+        help=(
+            "Let SUPPRESSED findings escalate exit code 3 via "
+            "--fail-on-severity. Off by default, because suppression is "
+            "how an operator silences a finding in their OWN repository. "
+            "Turn it on when scanning a tree you do not control: both "
+            "suppression routes — a '# scarno: allow' comment and "
+            "[tool.scarno.findings] in pyproject.toml — are read out of "
+            "that tree, so whoever wrote the code also chose what the "
+            "gate ignores. Argv-only."
         ),
     ),
     fail_on_remote_severity: bool = typer.Option(
@@ -1063,6 +1185,53 @@ def main(
             "patterns (patterns are anchored to the project root)"
         )
 
+    # FR-278 — resolve the classification mode. --no-gitignore is an alias
+    # for --gitignore include; asking for both include and another mode
+    # is a usage error, not a silent precedence rule.
+    try:
+        gitignore_mode = (
+            GitignoreMode(gitignore.lower()) if gitignore is not None
+            else GitignoreMode.UNCERTAIN
+        )
+    except ValueError:
+        _echo_err(
+            "--gitignore must be one of uncertain, include, exclude "
+            f"(got {sanitise(gitignore or '')!r})"
+        )
+        raise typer.Exit(code=2)
+    if no_gitignore:
+        if gitignore is not None and gitignore_mode is not GitignoreMode.INCLUDE:
+            _echo_err(
+                "--no-gitignore conflicts with --gitignore "
+                f"{gitignore_mode.value} (--no-gitignore means "
+                "--gitignore include)"
+            )
+            raise typer.Exit(code=2)
+        gitignore_mode = GitignoreMode.INCLUDE
+
+    # SEC-NEW-79 — sanitise --exclude exactly like --test-paths.
+    try:
+        operator_excludes = sanitise_exclude_globs(tuple(exclude or ()))
+    except ValueError as exc:
+        _echo_err(sanitise(str(exc)))
+        raise typer.Exit(code=2)
+
+    # FR-281 — the prefix only means something in a SARIF report. Accepting
+    # it silently with another format would hide a misconfigured workflow.
+    path_prefix = ""
+    if sarif_path_prefix is not None:
+        if fmt != "sarif":
+            _echo_err(
+                "--sarif-path-prefix only applies to --format sarif "
+                f"(got --format {sanitise(fmt)})"
+            )
+            raise typer.Exit(code=2)
+        try:
+            path_prefix = sanitise_sarif_path_prefix(sarif_path_prefix)
+        except ValueError as exc:
+            _echo_err(sanitise(str(exc)))
+            raise typer.Exit(code=2)
+
     # REQ-24 — cross-flag validation. Each REQ-24 capability composes
     # onto the previous one; setting an outer flag without the inner
     # is a usage error, not a silent no-op.
@@ -1106,7 +1275,8 @@ def main(
         fail_on_severity=severity,
         show_suppressed=show_suppressed,
         language_filter=language_filter,
-        use_gitignore=not no_gitignore,
+        gitignore=gitignore_mode,
+        operator_excludes=operator_excludes,
         exclude_tests=exclude_tests,
         test_paths=sanitised_paths,
         exclude_dev=exclude_dev,
@@ -1116,6 +1286,7 @@ def main(
         allow_remote_fetch=allow_remote_fetch,
         integrity_cross_check=integrity_cross_check,
         fail_on_remote_severity=fail_on_remote_severity,
+        fail_on_suppressed_severity=fail_on_suppressed_severity,
         # FR-256 — repeatable --index entries; parsing happens later via
         # IndexConfigResolver so warnings can be emitted into the
         # persistent report channel (FR-263) rather than stderr.
@@ -1125,6 +1296,7 @@ def main(
         private_index_hosts=tuple(allow_private_index_host or ()),
         # REQ-24 — OS-native trust store for outbound TLS. Argv-only.
         native_tls=native_tls,
+        sarif_path_prefix=path_prefix,
     )
     try:
         exit_code = _run(opts)

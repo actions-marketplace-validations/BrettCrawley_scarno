@@ -49,6 +49,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
@@ -65,6 +66,7 @@ from scarno.models import (
 from scarno.security import (
     PathEscapeError,
     resolve_and_confine,
+    safe_jar_entries,
     sanitise,
 )
 
@@ -91,29 +93,46 @@ def _compute_max_workers() -> int:
 
 
 # Method / constructor:  public int utilityMethod(java.lang.String);
+#                        public com.thirdparty.Helper(java.lang.String);
+#                        void packagePrivate() throws java.io.IOException;
 # Field:                 public static final java.lang.String VERSION;
+#                        int packagePrivateField;
 # Class header:          public class com.thirdparty.Helper {
 _JAVAP_HEADER_RE = re.compile(
     r"^\s*(?:public\s+|protected\s+|abstract\s+|final\s+|static\s+)*"
     r"(?:class|interface|enum)\s+(?P<fqcn>[\w.$]+)",
 )
+
+# Modifiers are OPTIONAL (``*``, not ``+``) and include ``private``.
+#
+# A package-private member carries no access modifier at all — javap
+# prints ``void foo();`` — so requiring at least one modifier dropped
+# every one of them. ``private`` is accepted so the parser is correct
+# for any javap access level, including ``-p``, even though the
+# extraction runs at ``-package`` and never emits private members.
+_JAVAP_MODIFIER = (
+    r"(?:public|protected|private|static|final|abstract|synchronized"
+    r"|native|strictfp|default|volatile|transient)"
+)
 _JAVAP_METHOD_RE = re.compile(
-    r"""
+    rf"""
     ^\s*
-    (?P<modifiers>(?:public|protected|static|final|abstract|synchronized|native)\s+)+
+    (?P<modifiers>(?:{_JAVAP_MODIFIER}\s+)*)
     (?:(?P<return>[\w.$<>\[\],\s?]+?)\s+)?     # optional return type (constructors omit it)
-    (?P<name>[\w$<>]+)
-    \s*\((?P<args>[^)]*)\)\s*;\s*$
+    (?P<name>[\w.$<>]+)                          # dots: javap prints constructors fully qualified
+    \s*\((?P<args>[^)]*)\)
+    (?:\s*throws\s+[\w.$,\s<>\[\]]+?)?         # optional throws clause
+    \s*;\s*$
     """,
     re.VERBOSE,
 )
 _JAVAP_FIELD_RE = re.compile(
-    r"""
+    rf"""
     ^\s*
-    (?P<modifiers>(?:public|protected|static|final|volatile|transient)\s+)+
+    (?P<modifiers>(?:{_JAVAP_MODIFIER}\s+)*)
     (?P<type>[\w.$<>\[\],\s]+?)\s+
-    (?P<name>\w+)\s*;\s*$
-    """,
+    (?P<name>[\w$]+)\s*;\s*$    # '$' is a legal identifier char: this$0,
+    """,                        # val$x, $assertionsDisabled
     re.VERBOSE,
 )
 
@@ -140,12 +159,24 @@ def javap_public_signatures(stdout: str) -> set[JavaSignature]:
                 m.strip() for m in mm.group("modifiers").split() if m.strip()
             )
             name = mm.group("name")
-            # Constructors look like  `Helper(...)` — their name equals
-            # the class simple name, no return-type captured.
+            # javap prints a constructor fully qualified and with no
+            # return type — ``public com.thirdparty.Helper(...)`` — so
+            # match on the last segment and require the return group to
+            # be absent. Comparing the whole printed name against the
+            # class simple name never matched, which is why constructors
+            # were dropped entirely rather than merely misclassified.
             simple_class = current_fqcn.rsplit(".", 1)[-1]
-            member_kind = (
-                "constructor" if name == simple_class else "method"
+            is_constructor = (
+                mm.group("return") is None
+                and name.rsplit(".", 1)[-1] == simple_class
             )
+            member_kind = "constructor" if is_constructor else "method"
+            # Record a constructor under the simple name so its identity
+            # does not carry the package twice (the FQCN is already the
+            # first element of the identity tuple).
+            if is_constructor:
+                name = simple_class
+            raw_return = mm.group("return")
             out.add(
                 JavaSignature(
                     fqcn=current_fqcn,
@@ -153,6 +184,12 @@ def javap_public_signatures(stdout: str) -> set[JavaSignature]:
                     member_name=name,
                     descriptor=f"({mm.group('args').strip()})",
                     modifiers=modifiers,
+                    # Constructors have none; a changed return type is a
+                    # binary incompatibility the diff must see.
+                    return_type=(
+                        None if is_constructor or raw_return is None
+                        else raw_return.strip()
+                    ),
                 )
             )
             continue
@@ -188,10 +225,59 @@ class AbiDiffResult:
 
 
 def _identity(sig: JavaSignature) -> tuple[str, str, str]:
-    """Identity key for "is this the same symbol" matching: ignores
-    descriptor + modifiers so a method with a changed signature shows
-    up as ``changed`` rather than as ``removed + added``."""
+    """Identity key for "is this the same member" matching: ignores
+    descriptor + modifiers, so the sole overload of a method with a
+    retyped parameter shows up as ``changed`` rather than as
+    ``removed + added``.
+
+    Identity is the FIRST of two matching levels — overloads share it,
+    so it can never be the whole story. :func:`signature_diff` matches
+    on ``descriptor`` WITHIN an identity (FR-272); collapsing an
+    identity to one representative signature hides deleted overloads
+    and makes the result depend on set-iteration order. See
+    ``docs/SCARNO-BUG-signature-diff.md``.
+    """
     return (sig.fqcn, sig.member_kind, sig.member_name)
+
+
+def _signature_sort_key(
+    sig: JavaSignature,
+) -> tuple[str, str, str, str, tuple[str, ...], str]:
+    """Total, hash-independent ordering over signatures — used to emit
+    findings in a fixed order regardless of set-iteration order.
+
+    Return type is the final component: covariant overrides share every
+    other field, so without it two bridges would sort equal and fall back
+    to set-iteration order.
+    """
+    return (
+        sig.fqcn,
+        sig.member_kind,
+        sig.member_name,
+        sig.descriptor,
+        tuple(sorted(sig.modifiers)),
+        sig.return_type or "",
+    )
+
+
+def _group_by_identity(
+    signatures: set[JavaSignature],
+) -> dict[tuple[str, str, str], dict[str, set[JavaSignature]]]:
+    """``{identity: {descriptor: {signature, ...}}}``.
+
+    The innermost value is a SET, not a single signature: within one
+    identity a descriptor is unique in well-formed ``javap`` output
+    (Java forbids two overloads sharing a parameter list), but a class
+    header the parser failed to recognise can leave two members under
+    the placeholder FQCN. Keeping the set means such a collision is
+    handled by comparing everything, never by picking a winner.
+    """
+    grouped: dict[tuple[str, str, str], dict[str, set[JavaSignature]]] = {}
+    for sig in signatures:
+        grouped.setdefault(_identity(sig), {}).setdefault(
+            sig.descriptor, set()
+        ).add(sig)
+    return grouped
 
 
 def signature_diff(
@@ -201,35 +287,127 @@ def signature_diff(
 ) -> AbiDiffResult:
     """Compute ADDED / REMOVED / CHANGED between two signature sets.
 
-    A symbol is CHANGED when its identity (fqcn + kind + name) appears
-    in both sides but the descriptor or modifiers differ. Otherwise
-    it's pure-added or pure-removed.
+    Matching is identity-first, descriptor-second (FR-272). For an
+    identity present on both sides, with ``gone`` the declared
+    descriptors absent from the resolved side and ``new`` the resolved
+    descriptors absent from the declared side:
+
+    * the member is not overloaded on either side and its one
+      descriptor differs — the FR-233 "retyped parameter" case:
+      CHANGED, reported on the resolved side;
+    * otherwise every ``gone`` descriptor is REMOVED (a symbol the JVM
+      can no longer resolve — ``NoSuchMethodError`` — even when
+      sibling overloads survive) and every ``new`` one is ADDED. Once
+      a member IS overloaded, pairing a deletion with an unrelated
+      addition is a guess; the deletion is a fact, and REMOVED is the
+      bucket that names the descriptor the caller compiled against;
+    * a descriptor on both sides whose modifiers shifted is CHANGED.
+
+    The result is a pure function of the two input sets: no
+    representative signature is selected anywhere, so the output does
+    not vary with ``PYTHONHASHSEED`` (FR-273).
     """
-    declared_by_id: dict[tuple[str, str, str], JavaSignature] = {
-        _identity(s): s for s in declared
-    }
-    resolved_by_id: dict[tuple[str, str, str], JavaSignature] = {
-        _identity(s): s for s in resolved
-    }
+    declared_by_id = _group_by_identity(declared)
+    resolved_by_id = _group_by_identity(resolved)
     declared_ids = set(declared_by_id)
     resolved_ids = set(resolved_by_id)
-    added = frozenset(
-        resolved_by_id[i] for i in (resolved_ids - declared_ids)
-    )
-    removed = frozenset(
-        declared_by_id[i] for i in (declared_ids - resolved_ids)
-    )
+
+    added: set[JavaSignature] = set()
+    removed: set[JavaSignature] = set()
     changed: set[JavaSignature] = set()
+
+    for i in resolved_ids - declared_ids:
+        for sigs in resolved_by_id[i].values():
+            added |= sigs
+    for i in declared_ids - resolved_ids:
+        for sigs in declared_by_id[i].values():
+            removed |= sigs
+
     for i in declared_ids & resolved_ids:
-        d = declared_by_id[i]
-        r = resolved_by_id[i]
-        if d.descriptor != r.descriptor or d.modifiers != r.modifiers:
-            # Report the resolved-side signature — that's what's on the
+        d_map = declared_by_id[i]
+        r_map = resolved_by_id[i]
+        gone = set(d_map) - set(r_map)
+        new = set(r_map) - set(d_map)
+        if len(d_map) == 1 and len(r_map) == 1 and gone and new:
+            # The member is NOT overloaded on either side and its one
+            # descriptor differs: the FR-233 retyped-parameter case.
+            # Report the resolved side — that's what's on the
             # classpath today.
-            changed.add(r)
+            changed |= r_map[next(iter(new))]
+        else:
+            for desc in gone:
+                removed |= d_map[desc]
+            for desc in new:
+                added |= r_map[desc]
+        for desc in set(d_map) & set(r_map):
+            # Compare modifiers AND return type. The return type is not
+            # part of the descriptor on purpose — folding it in would
+            # split covariant overrides, and javap emits the synthetic
+            # bridge beside the real method — but it IS part of what the
+            # JVM resolves, so a change to it must surface. Comparing
+            # sets means a bridge pair present on both sides matches,
+            # while a genuine retype does not.
+            d_shape = {(s.modifiers, s.return_type) for s in d_map[desc]}
+            r_shape = {(s.modifiers, s.return_type) for s in r_map[desc]}
+            if d_shape != r_shape:
+                changed |= r_map[desc]
+
     return AbiDiffResult(
-        added=added, removed=removed, changed=frozenset(changed),
+        added=frozenset(added),
+        removed=frozenset(removed),
+        changed=frozenset(changed),
     )
+
+
+# ── JAR class enumeration (issue #2) ────────────────────────────────────────
+
+# javap is handed this many class names per invocation. Batching matters
+# because javap pays JVM startup per process; a batch also keeps a single
+# argv from growing without bound on a large archive.
+_JAVAP_CLASS_BATCH = 200
+# Ceiling on classes inspected per JAR. Reached only by very large
+# archives; when it bites the shortfall is REPORTED, never silent — a
+# quiet truncation here would reintroduce exactly the class of false
+# negative this enumeration exists to remove.
+_MAX_CLASSES_PER_JAR = 4_000
+
+
+def jar_class_names(jar_path: Path) -> list[str]:
+    """Return the fully-qualified class names declared in ``jar_path``.
+
+    Replaces guessing a single ``<group>.<Artifact>`` probe, which named
+    a class that does not exist for most real coordinates, so ``javap``
+    failed and the whole diff was skipped.
+
+    Package-private and nested classes are INCLUDED. A consumer can
+    declare its own class in the same package and reference a
+    package-private type, so its removal is a ``NoClassDefFoundError``;
+    and a public nested type such as ``Map.Entry`` is squarely part of
+    the API. Neither is distinguishable from a class file's name, which
+    is why the filter below is by role rather than by access.
+
+    ``module-info`` / ``package-info`` are descriptors, not types. The
+    ``META-INF/versions/N/`` prefixes of a multi-release JAR are skipped
+    because the base-version class is already listed.
+
+    Ordering is sorted so a run is reproducible.
+    """
+    try:
+        entries = safe_jar_entries(jar_path)
+    except (ValueError, OSError):
+        return []
+    names: set[str] = set()
+    for entry in entries:
+        if entry.startswith("META-INF/"):
+            continue
+        if not entry.endswith(".class"):
+            continue
+        stem = entry[: -len(".class")]
+        tail = stem.rsplit("/", 1)[-1]
+        if tail in ("module-info", "package-info"):
+            continue
+        names.add(stem.replace("/", "."))
+    return sorted(names)
 
 
 # ── Deterministic finding sort (R-Phase9-01) ────────────────────────────────
@@ -243,9 +421,18 @@ _SEVERITY_ORDER: dict[FindingSeverity, int] = {
 }
 
 
-def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, int, str, str]:
+def _finding_sort_key(
+    f: Finding,
+) -> tuple[int, str, str, str, int, str, str, str, str]:
     """Stable sort key — severity DESC, then identity-bearing fields ASC
-    for byte-identical output across runs of the same fixture."""
+    for byte-identical output across runs of the same fixture.
+
+    Every ABI finding carries ``file_path=""`` and ``line=0``, so
+    ``message`` does nearly all the discriminating here — which is why
+    it must name the overload (FR-274). ``remediation`` and
+    ``provenance`` follow as tiebreaks so the key stays total for two
+    findings that differ only in those.
+    """
     return (
         _SEVERITY_ORDER.get(f.severity, 99),
         f.kind.value,
@@ -254,6 +441,8 @@ def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, int, str, str]:
         f.line,
         f.rule_id,
         f.message,
+        f.remediation,
+        f.provenance,
     )
 
 
@@ -263,7 +452,10 @@ def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, int, str, str]:
 # Callable signature: (jar_path: Path, class_name: str) -> str | None.
 # Returns javap stdout on success, None on timeout / parse error /
 # binary missing. Caller must NEVER receive an exception from this.
-JavapCallable = Callable[[Path, str], str | None]
+# Accepts one class name or a batch of them. javap pays JVM startup per
+# process, so enumerating a JAR's classes one process at a time is not
+# affordable; the batch form is what the differ uses.
+JavapCallable = Callable[[Path, "str | Sequence[str]"], str | None]
 
 
 class CrossVersionAbiDiffer:
@@ -418,6 +610,13 @@ class CrossVersionAbiDiffer:
                 work_items.append((coord, n.declared_version, resolved_version))
 
         findings: list[Finding] = []
+        # Issue #3 — a library split moves classes between artefacts. The
+        # differ compares ONE coordinate across two versions, so a
+        # relocated class reads as removed even though it is still on the
+        # classpath via a sibling artefact. Index which classes the
+        # RESOLVED graph provides, so a removal is judged against the whole
+        # classpath rather than against one coordinate.
+        provider_index = self._build_class_provider_index(result)
 
         def _process_one(item: tuple[str, str, str]) -> None:
             coord, declared_version, resolved_version = item
@@ -462,22 +661,43 @@ class CrossVersionAbiDiffer:
                 if "remote" in (declared_provenance, resolved_provenance)
                 else "local"
             )
-            # The JAR's primary class is conventionally the
-            # ``<group>.<artifact>`` head; we ask javap for the package
-            # via its short name. The injected helper validates the
-            # class name internally.
-            class_name = self._class_name_from_coord(coord)
-            declared_stdout = self._invoke_javap(declared_jar, class_name)
-            resolved_stdout = self._invoke_javap(resolved_jar, class_name)
-            if declared_stdout is None or resolved_stdout is None:
+            # Inspect the classes the JARs actually declare. The old
+            # ``<group>.<Artifact>`` probe was a guess that named no
+            # real class for most coordinates, so javap failed and the
+            # diff was skipped entirely (issue #2).
+            declared_classes = jar_class_names(declared_jar)
+            resolved_classes = jar_class_names(resolved_jar)
+            if not declared_classes and not resolved_classes:
+                with self._findings_lock:
+                    result.errors.append(
+                        f"abi-diff: no classes listed in either JAR for "
+                        f"{sanitise(coord)}; skipping."
+                    )
+                return
+            for label, names in (
+                ("declared", declared_classes), ("resolved", resolved_classes),
+            ):
+                if len(names) > _MAX_CLASSES_PER_JAR:
+                    with self._findings_lock:
+                        result.errors.append(
+                            f"abi-diff: {sanitise(coord)} {label} JAR "
+                            f"declares {len(names)} classes; inspecting the "
+                            f"first {_MAX_CLASSES_PER_JAR}. Removals in the "
+                            f"remainder are NOT reported."
+                        )
+            declared_sigs = self._signatures_for(
+                declared_jar, declared_classes[:_MAX_CLASSES_PER_JAR],
+            )
+            resolved_sigs = self._signatures_for(
+                resolved_jar, resolved_classes[:_MAX_CLASSES_PER_JAR],
+            )
+            if not declared_sigs and not resolved_sigs:
                 with self._findings_lock:
                     result.errors.append(
                         f"abi-diff: javap returned no output for "
                         f"{sanitise(coord)}; skipping."
                     )
                 return
-            declared_sigs = javap_public_signatures(declared_stdout)
-            resolved_sigs = javap_public_signatures(resolved_stdout)
             diff = signature_diff(
                 declared=declared_sigs, resolved=resolved_sigs,
             )
@@ -488,6 +708,7 @@ class CrossVersionAbiDiffer:
                 diff=diff,
                 source_symbols=source_symbols.get(coord, set()),
                 provenance=comparison_provenance,
+                provider_index=provider_index,
             )
             with self._findings_lock:
                 findings.extend(produced)
@@ -502,6 +723,61 @@ class CrossVersionAbiDiffer:
         return findings
 
     # ── Helpers ─────────────────────────────────────────────────────────────
+
+    def _build_class_provider_index(
+        self, result: AnalysisResult
+    ) -> dict[str, str]:
+        """``{FQCN: coordinate}`` over the RESOLVED version of every dep.
+
+        When a library is split for modularity its classes move between
+        artefacts. Diffing one coordinate across two versions then shows
+        every relocated class as removed, and ``TS-ABI-RUNTIME-RISK``
+        claims a NoSuchMethodError that cannot happen — the class is
+        still on the classpath, just shipped by a sibling artefact.
+
+        Only class-level presence is indexed. Listing an archive needs no
+        ``javap``, so this is cheap; and it is deliberately treated as
+        necessary-but-not-sufficient by the caller, because a class can
+        move AND lose the member.
+
+        Only resolved versions belong here: the declared side is what is
+        being diffed against.
+        """
+        index: dict[str, str] = {}
+        for node in (result.versioned_nodes or []):
+            if not node.is_resolved or not node.declared_version:
+                continue
+            jar_path, _ = self._resolve_jar(
+                node.canonical, node.declared_version
+            )
+            if jar_path is None or not jar_path.exists():
+                continue
+            for fqcn in jar_class_names(jar_path):
+                # First writer wins: a class provided by two artefacts is
+                # already ambiguous, and naming either is enough to show
+                # the symbol has not left the classpath.
+                index.setdefault(fqcn, node.canonical)
+        return index
+
+    def _signatures_for(
+        self, jar_path: Path, class_names: list[str]
+    ) -> set[JavaSignature]:
+        """Parse the ABI surface of ``class_names`` out of ``jar_path``.
+
+        javap is invoked in batches because it pays JVM startup per
+        process; one process per class would make enumeration
+        unaffordable on any real archive. A batch that fails — a class
+        javap cannot read, say — costs only that batch, so one bad entry
+        does not discard the whole JAR.
+        """
+        out: set[JavaSignature] = set()
+        for start in range(0, len(class_names), _JAVAP_CLASS_BATCH):
+            batch = class_names[start:start + _JAVAP_CLASS_BATCH]
+            stdout = self._invoke_javap(jar_path, batch)
+            if stdout is None:
+                continue
+            out |= javap_public_signatures(stdout)
+        return out
 
     def _class_name_from_coord(self, coordinate: str) -> str:
         """Construct a probe FQCN for javap. We don't know which class
@@ -527,6 +803,7 @@ class CrossVersionAbiDiffer:
         diff: AbiDiffResult,
         source_symbols: set[str],
         provenance: str = "local",
+        provider_index: dict[str, str] | None = None,
     ) -> list[Finding]:
         """Convert an :class:`AbiDiffResult` into Finding objects. For
         each REMOVED / CHANGED symbol that intersects ``source_symbols``
@@ -537,22 +814,82 @@ class CrossVersionAbiDiffer:
         :class:`Finding`. Callers pass ``"remote"`` when either side of
         the underlying comparison was sourced from the REQ-24
         quarantined cache.
+
+        Messages name the OVERLOAD, not just the member (FR-274):
+        ``signature_diff`` reports per-descriptor, so two overloads of
+        one member reach this method together and a descriptor-less
+        message would render them as two identical lines that
+        :func:`_finding_sort_key` cannot order.
         """
         out: list[Finding] = []
-        risk_classes = {
-            ("REMOVED", s) for s in diff.removed
-        } | {
-            ("CHANGED", s) for s in diff.changed
-        } | {
-            ("ADDED", s) for s in diff.added
-        }
+        risk_classes = [
+            *(("REMOVED", s) for s in sorted(diff.removed, key=_signature_sort_key)),
+            *(("CHANGED", s) for s in sorted(diff.changed, key=_signature_sort_key)),
+            *(("ADDED", s) for s in sorted(diff.added, key=_signature_sort_key)),
+        ]
+        providers = provider_index or {}
         for action, sig in risk_classes:
+            # Issue #3 — a class absent from the resolved JAR but still
+            # provided by another resolved artefact has been RELOCATED by
+            # a library split, not removed. Claiming NoSuchMethodError for
+            # it is a false positive, so it is reported as drift naming
+            # where the class went.
+            #
+            # Class-level presence is necessary, not sufficient: the class
+            # may have moved and dropped the member. So this downgrades
+            # the finding rather than dropping it, and says so.
+            relocated_to = (
+                providers.get(sig.fqcn) if action == "REMOVED" else None
+            )
+            if relocated_to is not None and relocated_to == coord:
+                # Same coordinate provides it — not a relocation.
+                relocated_to = None
             symbol_id = f"{sig.fqcn}.{sig.member_name}"
+            # Fields carry a type descriptor, members a parameter list.
+            # A method's return type is prefixed when known: a change to
+            # it alone is a binary incompatibility, and without it the
+            # message would name text identical to the declared side and
+            # read as though nothing had changed.
+            if sig.member_kind == "field":
+                symbol_display = f"{sig.descriptor} {symbol_id}"
+            elif sig.return_type:
+                symbol_display = (
+                    f"{sig.return_type} {symbol_id}{sig.descriptor}"
+                )
+            else:
+                symbol_display = f"{symbol_id}{sig.descriptor}"
             is_called = any(
                 symbol_id == ref or ref.endswith("." + sig.member_name)
                 for ref in source_symbols
             )
-            if action == "REMOVED" and is_called:
+            if relocated_to is not None:
+                out.append(
+                    Finding(
+                        rule_id="TS-ABI-DRIFT",
+                        kind=FindingKind.ABI_DRIFT,
+                        severity=FindingSeverity.MEDIUM,
+                        file_path="",
+                        line=0,
+                        snippet="",
+                        message=(
+                            f"{sanitise(symbol_display)} is no longer in "
+                            f"{sanitise(coord)} at resolved "
+                            f"{sanitise(resolved_version)}, but "
+                            f"{sanitise(sig.fqcn)} is still provided by "
+                            f"{sanitise(relocated_to)} — the class moved "
+                            f"between artefacts rather than being removed."
+                        ),
+                        remediation=(
+                            "Usually a library split; the symbol is still "
+                            "on the classpath. Confirm the member itself "
+                            "still exists at the new location — a class "
+                            "can move AND lose a member."
+                        ),
+                        package_hint=sanitise(coord),
+                        provenance=provenance,
+                    )
+                )
+            elif action == "REMOVED" and is_called:
                 out.append(
                     Finding(
                         rule_id="TS-ABI-RUNTIME-RISK",
@@ -562,8 +899,8 @@ class CrossVersionAbiDiffer:
                         line=0,
                         snippet="",
                         message=(
-                            f"{sanitise(symbol_id)} called by your source, "
-                            f"exists in declared "
+                            f"{sanitise(symbol_display)} called by your "
+                            f"source, exists in declared "
                             f"{sanitise(declared_version)} but "
                             f"REMOVED in resolved "
                             f"{sanitise(resolved_version)}."
@@ -587,8 +924,8 @@ class CrossVersionAbiDiffer:
                         line=0,
                         snippet="",
                         message=(
-                            f"{sanitise(symbol_id)} called by your source; "
-                            f"signature CHANGED between declared "
+                            f"{sanitise(symbol_display)} called by your "
+                            f"source; signature CHANGED between declared "
                             f"{sanitise(declared_version)} and resolved "
                             f"{sanitise(resolved_version)}."
                         ),
@@ -610,7 +947,7 @@ class CrossVersionAbiDiffer:
                         line=0,
                         snippet="",
                         message=(
-                            f"{sanitise(symbol_id)} {action} between "
+                            f"{sanitise(symbol_display)} {action} between "
                             f"declared {sanitise(declared_version)} and "
                             f"resolved {sanitise(resolved_version)}."
                         ),

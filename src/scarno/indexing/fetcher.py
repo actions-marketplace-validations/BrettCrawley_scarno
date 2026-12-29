@@ -34,7 +34,9 @@ Invariants (mapping to REQ-24 SRTM):
   the next endpoint on 401 / 403 / 404. Falling through would leak
   internal coordinate names to public indexes (I2). Only
   connection-level failures (DNS / TLS / timeout / 502 / 503 / 504)
-  fall through.
+  fall through. This holds on the ``--integrity-cross-check`` path
+  too: a 4xx from the primary index ends the fetch without querying
+  the secondary.
 * SEC-NEW-64 — Cache root mode 0700.
 * SEC-NEW-65 — Every cache write through ``resolve_and_confine``.
 * SEC-NEW-66 — Total cache size cap with LRU eviction.
@@ -59,6 +61,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from urllib.parse import quote
 
 from scarno.indexing.endpoint import IndexEndpoint
 from scarno.indexing.http_client import (
@@ -66,7 +69,10 @@ from scarno.indexing.http_client import (
     SafeHttpsClient,
     SafeHttpsError,
 )
-from scarno.indexing.validator import ValidatedCoordinate
+from scarno.indexing.validator import (
+    ValidatedCoordinate,
+    is_valid_fetch_version,
+)
 from scarno.models import Finding, FindingKind, FindingSeverity
 from scarno.security import (
     PathEscapeError,
@@ -106,6 +112,53 @@ _CHECKSUM_ALGOS: Final[tuple[tuple[str, str], ...]] = (
     ("sha256", ".sha256"),
     ("sha1", ".sha1"),
 )
+
+
+# ── Declared-version → single path segment ─────────────────────────────────
+#
+# The declared version comes from the analysed project's dependency file
+# (pom.xml / build.gradle), so it is attacker-controlled input, and it is
+# interpolated into BOTH the artefact URL and the quarantined-cache path.
+# The group/artifact halves of those paths are already pinned by the
+# ValidatedCoordinate regex; the version gets nothing equivalent, so it is
+# percent-encoded here to stop it *being* path structure.
+#
+# ``quote`` never encodes the RFC 3986 unreserved set (A-Za-z0-9 and
+# ``- . _ ~``). ``_SEGMENT_SAFE`` additionally keeps the RFC 3986
+# sub-delims literal: none of them can terminate a path segment, and
+# ``+`` in particular is a real Maven version character (the whole Fabric
+# ecosystem publishes versions like ``1.20.1+build.10``) — encoding it
+# would change the URL and the cache path for perfectly legitimate
+# projects. ``%``, ``/``, ``?`` and ``#`` are deliberately NOT safe:
+# they are exactly the characters that would let a pom.xml choose the
+# request path on the operator's index. ``:`` and ``@`` are legal in a
+# path segment but never appear in a Maven version, and ``:`` is illegal
+# in a Windows filename, so they stay encoded.
+_SEGMENT_SAFE: Final[str] = "!$&'()*+,;="
+
+
+def _path_segment(value: str) -> str:
+    """Percent-encode ``value`` so it can only ever be ONE path segment.
+
+    A version built from unreserved characters and sub-delims — which
+    covers ordinary Maven versions, including the ``1.20.1+build.10``
+    build-metadata family — encodes to itself, so the request and the
+    cache layout are unchanged for legitimate input. Anything that
+    could act as structure (``/``, ``?``, ``#``, and ``%`` itself, so
+    an encoded separator cannot round-trip back into one) is encoded.
+
+    ``.`` is unreserved, so ``quote`` leaves ``.`` / ``..`` / ``...``
+    alone — and a dot-only segment is removed (or climbs) during path
+    normalisation both at the far end and in ``Path.resolve``. Encode
+    the dots in that case so the segment survives as itself.
+
+    The mapping is injective: distinct versions never collapse onto one
+    URL or one cache entry.
+    """
+    encoded = quote(value, safe=_SEGMENT_SAFE)
+    if encoded and not encoded.strip("."):
+        encoded = encoded.replace(".", "%2E")
+    return encoded
 
 
 # ── Audit-emit helper (fail-secure per N-4) ────────────────────────────────
@@ -181,7 +234,10 @@ def _cache_relative_path(
     Maven layout mirrors ``~/.m2`` so a familiar ``ls`` shows what
     scarno has fetched. Other ecosystems land in subdirectories
     keyed by ecosystem name. ``version`` MUST already be sanitised
-    (callers use :func:`sanitise_declared_version` before this point).
+    (callers use :func:`sanitise_declared_version` before this point);
+    it is additionally run through :func:`_path_segment` here so a
+    version from the analysed project cannot contribute separators or
+    dot-segments to the cache layout.
 
     ``extension`` selects the artefact kind — ``"jar"`` (default,
     pre-Option-2 behaviour) or ``"pom"`` (Option 2 transitive POM
@@ -193,16 +249,20 @@ def _cache_relative_path(
         raise ValueError(
             f"_cache_relative_path: extension {extension!r} not in allow-list"
         )
+    version_segment = _path_segment(version)
     if coord.ecosystem == "maven":
         group, artifact = coord.components
         group_path = Path(*group.split("."))
-        return Path(coord.ecosystem) / group_path / artifact / version / (
-            f"{artifact}-{version}.{extension}"
+        return (
+            Path(coord.ecosystem) / group_path / artifact / version_segment
+            / f"{artifact}-{version_segment}.{extension}"
         )
     # Generic fallback for future ecosystems (npm, etc.) — components
     # joined as path segments. v1 doesn't use this; the fetcher
     # short-circuits for non-Maven ecosystems.
-    return Path(coord.ecosystem, *coord.components, version, "artefact")
+    return Path(
+        coord.ecosystem, *coord.components, version_segment, "artefact"
+    )
 
 
 def _file_age_seconds(path: Path) -> float:
@@ -366,6 +426,31 @@ class RemoteArtifactFetcher:
                 "(version did not survive sanitisation)"
             )
             return None
+        # The version is repo-derived and is templated into the
+        # outbound index URL and the cache path. The sanitiser above is
+        # a report-rendering control: it leaves ``/``, ``..``, ``?``,
+        # ``#``, ``%``, ``&`` and ``:`` intact, so it cannot stop a
+        # hostile ``<version>`` from steering the GET to an arbitrary
+        # path/query on the configured (possibly internal) index host.
+        # Require the strict allow-list before the value reaches ANY
+        # URL or path construction. This is the sole entry point into
+        # the fetch machinery, so the checksum-sibling URLs derived
+        # from the artefact URL are covered too.
+        if not is_valid_fetch_version(clean_version):
+            _audit(
+                self._warnings,
+                f"req24-fetch: rejecting unsafe version "
+                f"{sanitise(version)!r} for {sanitise(coord.raw)} "
+                "(not a valid index path segment)"
+            )
+            return None
+        # NOTE: the F20 patch also emitted an audit line here for a
+        # version holding structural characters, on the assumption that
+        # such a version would be encoded and fetched. The allow-list
+        # above rejects it outright instead, so that branch would be
+        # unreachable; the encoding it introduced is kept at both sinks
+        # as defence in depth, where it still guards any future call
+        # path that reaches them without passing through this gate.
 
         # 2. Filter endpoints to this ecosystem; respect coordinate_prefix
         #    (v2-reserved field; v1 endpoints leave it None so this is a
@@ -564,13 +649,32 @@ class RemoteArtifactFetcher:
         (primary only) with an audit line — this preserves usability
         when the secondary is just down.
         """
-        primary_bytes = self._fetch_artefact_bytes(
+        primary_outcome, primary_bytes = self._fetch_artefact_bytes(
             coord, version, primary, extension,
         )
         if primary_bytes is None:
-            # Primary failed — without it there's no anchor to
-            # cross-check against. Fall back to the standard single-
-            # source loop (so the secondary still gets a chance).
+            if primary_outcome is _Outcome.AUTHORITATIVE_NOT_FOUND:
+                # SEC-NEW-61 — the primary answered authoritatively
+                # (4xx / unexpected status / over-cap). Querying the
+                # secondary here would leak the coordinate to the
+                # lower-priority index (T-44 probe oracle) and let it
+                # substitute an artefact the primary says does not
+                # exist (dependency confusion). Cross-check is an
+                # integrity *strengthening* flag; it must not weaken
+                # the keystone confidentiality control.
+                _audit(
+                    self._warnings,
+                    f"req24-fetch: authoritative not-found from "
+                    f"{sanitise(primary.url)} for {sanitise(coord.raw)}"
+                    f"@{sanitise(version)}; NOT falling through to "
+                    f"{sanitise(secondary.url)} (would leak coord to "
+                    "next index) — cross-check"
+                )
+                return None
+            # Primary failed at the connection level — without it
+            # there's no anchor to cross-check against. Fall back to
+            # the standard single-source loop (so the secondary still
+            # gets a chance), exactly as SEC-NEW-61 permits.
             for endpoint in (secondary,):
                 outcome = self._try_endpoint(
                     endpoint, coord, version, cache_path, extension,
@@ -581,7 +685,7 @@ class RemoteArtifactFetcher:
                     return None
             return None
 
-        secondary_bytes = self._fetch_artefact_bytes(
+        _secondary_outcome, secondary_bytes = self._fetch_artefact_bytes(
             coord, version, secondary, extension,
         )
         if secondary_bytes is None:
@@ -611,7 +715,7 @@ class RemoteArtifactFetcher:
             _CROSS_CHECK_BACKOFF_JITTER_S,
         )
         time.sleep(max(0.0, backoff))
-        retry_bytes = self._fetch_artefact_bytes(
+        _retry_outcome, retry_bytes = self._fetch_artefact_bytes(
             coord, version, secondary, extension,
         )
         if retry_bytes is not None and hashlib.sha256(
@@ -674,12 +778,18 @@ class RemoteArtifactFetcher:
         version: str,
         endpoint: IndexEndpoint,
         extension: str = "jar",
-    ) -> bytes | None:
+    ) -> tuple["_Outcome", bytes | None]:
         """Fetch just the artefact bytes from one endpoint, applying
         size cap + 4xx-authoritative semantics, but WITHOUT writing
-        to the cache. Returns the body on success, ``None`` on any
-        failure (with sanitised audit line). Used by both the
-        cross-check path and (indirectly) the single-source path."""
+        to the cache.
+
+        Returns ``(_Outcome, body)`` — the same three-way verdict the
+        single-source loop uses (:meth:`_try_endpoint`), so callers can
+        tell an *authoritative* refusal (4xx / unexpected status / cap)
+        apart from a connection-level failure (DNS / TLS / timeout /
+        502 / 503 / 504). SEC-NEW-61 permits falling through to another
+        index ONLY for the latter. ``body`` is non-``None`` exactly
+        when the outcome is :attr:`_Outcome.SUCCESS`."""
         url = self._artefact_url(endpoint, coord, version, extension)
         try:
             response = self._client.get(url)
@@ -690,14 +800,14 @@ class RemoteArtifactFetcher:
                 f"{sanitise(coord.raw)}@{sanitise(version)} from "
                 f"{sanitise(endpoint.url)}: {sanitise(str(exc))}"
             )
-            return None
+            return _Outcome.FALLTHROUGH, None
         if response.status in _FALLTHROUGH_STATUS_CODES:
             _audit(
                 self._warnings,
                 f"req24-fetch: {response.status} from "
                 f"{sanitise(endpoint.url)} (cross-check)"
             )
-            return None
+            return _Outcome.FALLTHROUGH, None
         if response.status >= 400:
             _audit(
                 self._warnings,
@@ -705,9 +815,9 @@ class RemoteArtifactFetcher:
                 f"{sanitise(endpoint.url)} for "
                 f"{sanitise(coord.raw)}@{sanitise(version)} (cross-check)"
             )
-            return None
+            return _Outcome.AUTHORITATIVE_NOT_FOUND, None
         if response.status != 200:
-            return None
+            return _Outcome.AUTHORITATIVE_NOT_FOUND, None
         if len(response.body) > self._cache.per_artefact_max_bytes:
             _audit(
                 self._warnings,
@@ -715,8 +825,8 @@ class RemoteArtifactFetcher:
                 f"exceeds per-artefact cap "
                 f"({self._cache.per_artefact_max_bytes}) — cross-check"
             )
-            return None
-        return response.body
+            return _Outcome.AUTHORITATIVE_NOT_FOUND, None
+        return _Outcome.SUCCESS, response.body
 
     def _finalise_single_source(
         self,
@@ -926,12 +1036,26 @@ class RemoteArtifactFetcher:
             raise ValueError(
                 f"_artefact_url: extension {extension!r} not in allow-list"
             )
+        # Defence in depth: ``fetch`` already gates the version, but the
+        # allow-list is re-asserted at the sink so no future call path
+        # can template an unvalidated, repo-derived version into the
+        # request path or query.
+        if not is_valid_fetch_version(version):
+            raise ValueError(
+                f"_artefact_url: version {version!r} is not a valid "
+                "index path segment"
+            )
         group, artifact = coord.components
         group_path = group.replace(".", "/")
         base = endpoint.url.rstrip("/")
+        # The version is analysed-project input: encode it so it can
+        # only ever be the <version> segment. The .sha512 / .sha256 /
+        # .sha1 cross-fetch URLs are built by appending to this string,
+        # so they inherit the same containment.
+        version_segment = _path_segment(version)
         return (
-            f"{base}/{group_path}/{artifact}/{version}/"
-            f"{artifact}-{version}.{extension}"
+            f"{base}/{group_path}/{artifact}/{version_segment}/"
+            f"{artifact}-{version_segment}.{extension}"
         )
 
 

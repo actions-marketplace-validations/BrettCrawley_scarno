@@ -21,7 +21,10 @@ regex-based with anchored patterns and a strict line-length cap
 
 Safety:
   * Never shells out to ``gradle`` / ``groovy`` / ``kotlinc`` (SEC-011).
-    Subprocess invocation is tested against explicitly in
+    Running Gradle evaluates the project's build scripts, which is code
+    execution on an untrusted tree, so there is no opt-in path either
+    (GitHub issue #1). Enforced statically by
+    ``tests/security/test_no_gradle_spawn.py`` and at runtime by
     ``tests/unit/test_gradle.py::TestSecurity``.
   * All regex patterns are bounded; the worst-case scan is linear in
     file size.
@@ -30,11 +33,7 @@ Safety:
 """
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import subprocess  # noqa: S404 — wrapped via safe_subprocess_run
-import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,8 +44,6 @@ from scarno.models import AnalysisResult, Dependency, DependencyStatus
 from scarno.security import MAX_FILE_BYTES, PathEscapeError, resolve_and_confine
 
 if TYPE_CHECKING:
-    from subprocess import CompletedProcess
-
     from scarno.models import DepEdge
 
 _MAX_LINE_BYTES = 64 * 1024
@@ -209,9 +206,9 @@ class GradleBuildResolver(BaseAnalyser):
         deps_by_key: dict[tuple[str, str], Dependency] = {}
 
         build_files = _discover_build_files(root, errors)
-        for path in build_files:
+        for path, rel_source in build_files:
             try:
-                _parse_build_file(path, root, catalog, deps_by_key, errors)
+                _parse_build_file(path, rel_source, catalog, deps_by_key, errors)
             except Exception as exc:  # noqa: BLE001 — BaseAnalyser contract
                 errors.append(
                     f"gradle: unexpected error parsing {path.name} — {exc}"
@@ -244,13 +241,22 @@ def _is_test_configuration_source(source: str) -> bool:
 # ── Build-file discovery ─────────────────────────────────────────────────────
 
 
-def _discover_build_files(root: Path, errors: list[str]) -> list[Path]:
-    """Return root build file + submodule build files via settings include."""
-    out: list[Path] = []
+def _discover_build_files(root: Path, errors: list[str]) -> list[tuple[Path, str]]:
+    """Return root build file + submodule build files via settings include.
+
+    Each entry is ``(read_path, rel_source)``. ``read_path`` is the path
+    that will actually be opened — for submodule build files it is the
+    symlink-resolved path confirmed to sit inside ``root``, so the
+    confinement check cannot be split from the read (SEC-002).
+    ``rel_source`` is the project-relative path as the project lays it
+    out, i.e. before symlink resolution, so ``Dependency.source`` stays
+    attributed to the including module.
+    """
+    out: list[tuple[Path, str]] = []
     for name in ("build.gradle", "build.gradle.kts"):
         candidate = root / name
         if candidate.exists():
-            out.append(candidate)
+            out.append((candidate, name))
             break  # at most one of the two at root
 
     # Discover included submodules
@@ -281,8 +287,25 @@ def _discover_build_files(root: Path, errors: list[str]) -> list[Path]:
                 continue
             for child_name in ("build.gradle", "build.gradle.kts"):
                 child_path = submodule_dir / child_name
-                if child_path.exists() and child_path not in out:
-                    out.append(child_path)
+                if not child_path.exists():
+                    continue
+                # Confining the directory is not enough: the build file
+                # inside it may itself be a symlink out of the tree. Read
+                # the resolved path so the check and the open cannot drift.
+                try:
+                    resolved_child = resolve_and_confine(child_path, root)
+                except PathEscapeError:
+                    errors.append(
+                        f"{settings_name}: build file for include '{module}' "
+                        f"escapes project root; skipped"
+                    )
+                    continue
+                try:
+                    rel_source = str(child_path.relative_to(root))
+                except ValueError:
+                    rel_source = child_name
+                if resolved_child not in {read_path for read_path, _ in out}:
+                    out.append((resolved_child, rel_source))
                     break
     return out
 
@@ -329,21 +352,23 @@ def _read_bounded(path: Path, errors: list[str]) -> str:
 
 def _parse_build_file(
     path: Path,
-    root: Path,
+    rel_source: str,
     catalog: _VersionCatalog,
     deps_by_key: dict[tuple[str, str], Dependency],
     errors: list[str],
 ) -> None:
+    """Parse one build file.
+
+    ``path`` is the confinement-checked path to read; ``rel_source`` is
+    the project-relative path recorded in ``Dependency.source`` (supplied
+    by :func:`_discover_build_files` so provenance survives symlinks).
+    """
     try:
         text = _read_bounded(path, errors)
     except _ReadError:
         return
 
     ext_vars = _collect_ext_vars(text)
-    try:
-        rel_source = str(path.relative_to(root))
-    except ValueError:
-        rel_source = path.name
     stripped = _strip_comments(text)
 
     # Literal deps — quoted strings without placeholders
@@ -633,9 +658,9 @@ def _resolve_catalog_version(
 # ── REQ-19 — per-edge declared-version emission from `gradle dependencies` ──
 #
 # We never invoke the `gradle` binary ourselves (per module docstring +
-# SEC-011); when this helper runs the user has already supplied a captured
-# `gradle dependencies` text output via REQ-20's resolved-version code path
-# (or PR-2's `_invoke_gradle_safe`). PR-1 just needs the parser.
+# SEC-011, GitHub issue #1). These parsers only read text: a captured
+# `gradle dependencies` output the operator supplies, or the project's
+# `gradle.lockfile`. Nothing here spawns a process.
 
 # Tree branches in `gradle dependencies` output:
 #   +--- com.example:a:1.0
@@ -728,117 +753,6 @@ def _check_lockfile_consistency(
         f"e.g. {sample}); the lockfile may be out of sync — verify before "
         f"trusting REQ-20 resolved-version output."
     )
-
-
-# ── REQ-19a / SEC-NEW-52 — Gradle binary resolution + PATH-fallback warning ─
-
-
-def _resolve_gradle_binary() -> str | None:
-    """Locate the ``gradle`` binary, preferring ``$GRADLE_HOME``.
-
-    Mirrors :func:`scarno.analysers.java.maven._resolve_mvn_binary`'s
-    SEC-NEW-28 pattern. Env var set + binary missing → returns None
-    (does NOT fall through to PATH); env var unset → PATH fallback
-    emits a one-time verbose-mode warning per SEC-NEW-52.
-    """
-    gradle_home = os.environ.get("GRADLE_HOME")
-    if gradle_home:
-        candidate = Path(gradle_home) / "bin" / "gradle"
-        if candidate.exists():
-            try:
-                resolved = candidate.resolve()
-                resolved.relative_to(Path(gradle_home).resolve())
-            except (OSError, ValueError):
-                return None
-            return str(resolved)
-        return None
-    found = shutil.which("gradle")
-    if found is not None:
-        _warn_path_fallback_once("gradle")
-    return found
-
-
-def _warn_path_fallback_once(binary_name: str) -> None:
-    """Emit a verbose-mode stderr warning the first time a binary is
-    resolved via PATH (no env-var pin). Idempotent per process per
-    binary name.
-    """
-    seen = getattr(_warn_path_fallback_once, "_seen", None)
-    if seen is None:
-        seen = set()
-        _warn_path_fallback_once._seen = seen  # type: ignore[attr-defined]
-    if binary_name in seen:
-        return
-    seen.add(binary_name)
-    print(
-        f"[scarno] warning: {binary_name} resolved via PATH (no "
-        f"GRADLE_HOME set); the binary is unverified — set GRADLE_HOME "
-        f"to confine resolution.",
-        file=sys.stderr,
-    )
-
-
-# ── REQ-19a / SEC-NEW-55 — argv-allowlist-checked gradle invocation ─────────
-
-
-_GRADLE_ALLOWED_TOKENS: frozenset[str] = frozenset(
-    {
-        "dependencies",
-        "--configuration",
-        "--console=plain",
-        "--no-daemon",
-        "--quiet",
-    }
-)
-_GRADLE_ALLOWED_CONFIGURATIONS: frozenset[str] = frozenset(
-    {"runtimeClasspath", "default", "compileClasspath"}
-)
-
-
-def _invoke_gradle_safe(
-    argv_tail: list[str], *, timeout_s: float = 60.0
-) -> CompletedProcess[str] | None:
-    """REQ-19a / SEC-NEW-55 — argv-allowlist-checked gradle invocation.
-
-    Every token in ``argv_tail`` MUST be on the fixed allowlist. The
-    configuration name (the value after ``--configuration``) is
-    checked against ``_GRADLE_ALLOWED_CONFIGURATIONS`` before any
-    subprocess spawn — adversarial config names raise ``ValueError``.
-    """
-    # Two-pass validation: first the token allowlist, then the
-    # configuration value.
-    for tok in argv_tail:
-        if tok in _GRADLE_ALLOWED_TOKENS:
-            continue
-        if tok in _GRADLE_ALLOWED_CONFIGURATIONS:
-            continue
-        raise ValueError(
-            f"_invoke_gradle_safe: token {tok!r} is not on the SEC-NEW-55 "
-            f"argv allowlist; only fixed REQ-20 flags + a configuration "
-            f"from {sorted(_GRADLE_ALLOWED_CONFIGURATIONS)} are permitted."
-        )
-    gradle = _resolve_gradle_binary()
-    if gradle is None:
-        return None
-    binary_root = (
-        Path(os.environ["GRADLE_HOME"])
-        if os.environ.get("GRADLE_HOME")
-        else None
-    )
-    try:
-        from scarno.security import (
-            BinaryNotConfinedError,
-            safe_subprocess_run,
-        )
-        return safe_subprocess_run(
-            [gradle, *argv_tail],
-            timeout_s=timeout_s,
-            binary_root=binary_root,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return None
-    except BinaryNotConfinedError:
-        return None
 
 
 # ── REQ-20 / FR-204 — resolved-version detection (Gradle) ───────────────────

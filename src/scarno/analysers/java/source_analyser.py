@@ -58,6 +58,7 @@ import os
 import re
 import shutil
 import subprocess  # noqa: S404 — wrapped via _invoke_javap_safe with strict validation
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -73,13 +74,21 @@ from scarno.analysers.java.maven import (
     _m2_repo_path,
     _validate_gav,
 )
+from scarno.analysers.name_counts import MAX_FULL_SCANS, count_boundary_refs
 from scarno.core.base_analyser import BaseAnalyser
+from scarno.core.discovery import (
+    GITIGNORED_ONLY_REASON,
+    GitignoreMode,
+    discover,
+    load_gitignore_matcher,
+    unignored_environments_line,
+)
 from scarno.models import AnalysisResult, Dependency, DependencyStatus, EntryPoint
 from scarno.security import (
-    MAX_FILE_BYTES,
     PathEscapeError,
     resolve_and_confine,
     safe_jar_entries,
+    sanitise,
 )
 
 _JAVAP_TIMEOUT_SEC = 10
@@ -254,7 +263,19 @@ def _build_jar_inventory_map(
             continue
         try:
             entries = safe_jar_entries(jar_path)
-        except (ValueError, OSError):
+        except ValueError as exc:
+            # A resource guard refused this JAR. Swallowing that turned a
+            # guard into silently wrong analysis: the dep simply vanishes
+            # from the inventory and is then classified on incomplete
+            # evidence, with nothing in the report to say so.
+            errors.append(
+                f"jar-inventory: {sanitise(dep.name)} skipped — "
+                f"{sanitise(str(exc))}"
+            )
+            continue
+        except OSError:
+            # Unreadable / missing file: already an ordinary miss, and
+            # _locate_dependency_jar has reported what it could.
             continue
         packages: set[str] = set()
         class_entries: list[str] = []
@@ -328,7 +349,7 @@ class JvmSourceAnalyser(BaseAnalyser):
                 findings=[],
             )
 
-        source_items = self._gather_source_files(root, errors)
+        source_items, ignored_items = self._gather_source_files(root, errors)
         import_paths: set[str] = set()
         annotations: set[str] = set()
         reflective_literals: set[str] = set()
@@ -346,7 +367,7 @@ class JvmSourceAnalyser(BaseAnalyser):
         # REQ-6b — prefer AST extraction; fall back to regex per-file when
         # tree-sitter isn't available for that language.
         for text, language in source_items:
-            facts = self._extract_facts(text, language)
+            facts = self._extract_facts(text, language, errors)
             import_paths |= facts.imports
             annotations |= facts.annotations
             reflective_literals |= facts.reflective_literals
@@ -378,6 +399,17 @@ class JvmSourceAnalyser(BaseAnalyser):
         import_paths |= wildcard_imports
 
         have_source_evidence = bool(source_items)
+
+        # FR-278 — usage signals from gitignored files, kept apart so they
+        # can only lift a SAFE verdict to UNCERTAIN.
+        ignored_signals: tuple[set[str], set[str], set[str]] | None = None
+        if ignored_items:
+            ignored_signals = (set(), set(), set())
+            for text, language in ignored_items:
+                facts = self._extract_facts(text, language, errors)
+                ignored_signals[0].update(facts.imports, facts.wildcard_imports)
+                ignored_signals[1].update(facts.annotations)
+                ignored_signals[2].update(facts.reflective_literals)
 
         # FR-134 — inspect each dependency JAR once to discover its real
         # Java packages (classification) and cache its class entries
@@ -456,6 +488,25 @@ class JvmSourceAnalyser(BaseAnalyser):
                 have_source_evidence=have_source_evidence,
                 jar_packages=jar_packages,
             )
+            # FR-278 — a dep still SAFE that gitignored (generated) code
+            # uses is UNCERTAIN, not SAFE. Any signal counts: an import,
+            # a DI annotation or a reflective literal. The reason is a
+            # fixed literal and names no file (PRV-008).
+            if (
+                new_status is DependencyStatus.SAFE
+                and ignored_signals is not None
+                and _classify_dep(
+                    dep,
+                    import_paths=ignored_signals[0],
+                    annotations=ignored_signals[1],
+                    reflective_literals=ignored_signals[2],
+                    have_source_evidence=True,
+                    jar_packages=jar_packages,
+                )[0] is not DependencyStatus.SAFE
+            ):
+                new_status, reason = (
+                    DependencyStatus.UNCERTAIN, GITIGNORED_ONLY_REASON,
+                )
             entry_points = self._enumerate_jar_entry_points(
                 dep, jar_inventory, import_paths,
                 import_counts=import_counts,
@@ -539,47 +590,74 @@ class JvmSourceAnalyser(BaseAnalyser):
 
     def _gather_source_files(
         self, root: Path, errors: list[str]
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """Return ``(classify, ignored_only)``, each a list of
+        ``(text, language)`` pairs where language is ``"java"`` or
+        ``"kotlin"``.
+
+        ``classify`` holds the files whose usage counts with full weight
+        under the analyser's :class:`GitignoreMode`. ``ignored_only`` holds
+        gitignored files whose usage can only make a dep UNCERTAIN (FR-278).
+        It is empty under ``EXCLUDE``.
+
+        Directories excluded by name (``target``, ``build`` …) never count
+        with full weight, as before. A gitignored source file under one is
+        generated code (``target/generated-sources``,
+        ``build/generated``), so outside ``EXCLUDE`` it is ignored-only
+        evidence: a dep only generated code uses is not safe to remove.
+        """
+        matcher = load_gitignore_matcher(errors, "jvm_source_analyser")
+        found = discover(
+            root,
+            (".java", ".kt"),
+            errors,
+            label="jvm_source_analyser",
+            classification_excluded_dirs=_EXCLUDED_DIR_NAMES,
+            operator_excludes=self.operator_excludes,
+            gitignore_matcher=matcher,
+            use_gitignore=matcher is not None,
+        )
+        if found.environment_dirs_unignored:
+            # PRV-008 — the CLI keeps one such line per run.
+            errors.append(
+                unignored_environments_line(found.environment_dirs_unignored)
+            )
+        mode = self.gitignore
+        classify_paths = found.for_classification(mode)
+        ignored_paths: list[Path] = []
+        if mode is not GitignoreMode.EXCLUDE:
+            if mode is GitignoreMode.UNCERTAIN:
+                ignored_paths.extend(found.ignored)
+            if matcher is not None:
+                ignored_paths.extend(
+                    p for p in found.rule_only if matcher(str(p))
+                )
+        return (
+            self._read_sources(classify_paths, errors),
+            self._read_sources(sorted(ignored_paths), errors),
+        )
+
+    @staticmethod
+    def _read_sources(
+        paths: list[Path], errors: list[str]
     ) -> list[tuple[str, str]]:
-        """Return a list of ``(text, language)`` pairs where language is
-        ``"java"`` or ``"kotlin"``. Skips excluded dirs, oversized files,
-        and confined-path escapes."""
         out: list[tuple[str, str]] = []
-        for pattern, language in (("*.java", "java"), ("*.kt", "kotlin")):
-            for raw_path in root.rglob(pattern):
-                rel_parts = raw_path.relative_to(root).parts
-                if any(p in _EXCLUDED_DIR_NAMES for p in rel_parts):
-                    continue
-                try:
-                    resolved = resolve_and_confine(raw_path, root)
-                except PathEscapeError:
-                    errors.append(
-                        f"jvm_source_analyser: symlink escape blocked: "
-                        f"{'/'.join(rel_parts)}"
-                    )
-                    continue
-                try:
-                    size = resolved.stat().st_size
-                except OSError as exc:
-                    errors.append(
-                        f"jvm_source_analyser: stat failed for {resolved.name} — {exc}"
-                    )
-                    continue
-                if size > MAX_FILE_BYTES:
-                    errors.append(
-                        f"jvm_source_analyser: skipped {resolved.name} — too large"
-                    )
-                    continue
-                try:
-                    text = resolved.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError) as exc:
-                    errors.append(
-                        f"jvm_source_analyser: could not read {resolved.name} — {exc}"
-                    )
-                    continue
-                out.append((text, language))
+        for path in paths:
+            language = "kotlin" if path.suffix.lower() == ".kt" else "java"
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(
+                    f"jvm_source_analyser: could not read {path.name} — "
+                    f"{sanitise(str(exc))}"
+                )
+                continue
+            out.append((text, language))
         return out
 
-    def _extract_facts(self, text: str, language: str) -> ExtractedFacts:
+    def _extract_facts(
+        self, text: str, language: str, errors: list[str] | None = None
+    ) -> ExtractedFacts:
         """Extract facts via tree-sitter AST if available; otherwise regex.
 
         The regex fallback is the Phase 2 path — a known-fragile approach
@@ -589,27 +667,40 @@ class JvmSourceAnalyser(BaseAnalyser):
         if AST_AVAILABLE:
             try:
                 if language == "java":
-                    return extract_java(text)
+                    return extract_java(text, errors=errors)
                 if language == "kotlin":
-                    return extract_kotlin(text)
+                    return extract_kotlin(text, errors=errors)
             except Exception:  # noqa: BLE001 — any grammar error → fallback
                 pass
         # Regex-fallback path — also populate import_counts so Java/Kotlin
-        # entry-point counts work even without tree-sitter wheels.
+        # entry-point counts work even without tree-sitter wheels. Counts
+        # come from one pass over the file's identifier tokens; a scan per
+        # import made a crafted, import-packed file quadratic (CWE-1333).
         imports = _extract_imports(text)
         facts = ExtractedFacts(
             imports=imports,
             annotations=_extract_annotations(text),
             reflective_literals=_extract_reflective_classnames(text),
         )
-        for fqcn in imports:
-            simple = fqcn.rsplit(".", 1)[-1]
-            if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", simple):
-                facts.import_counts[fqcn] = facts.import_counts.get(fqcn, 0) + 1
-                continue
-            n = len(re.findall(rf"\b{re.escape(simple)}\b", text))
+        pairs = [(fqcn, fqcn.rsplit(".", 1)[-1]) for fqcn in imports]
+        counts, uncounted = count_boundary_refs(
+            text,
+            [
+                simple
+                for _, simple in pairs
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", simple)
+            ],
+        )
+        for fqcn, simple in pairs:
+            n = counts.get(simple, 0)
             facts.import_counts[fqcn] = (
                 facts.import_counts.get(fqcn, 0) + max(n, 1)
+            )
+        if uncounted and errors is not None:
+            errors.append(
+                f"jvm_source_analyser: reference counting capped at "
+                f"{MAX_FULL_SCANS} unusual import names — "
+                f"{len(uncounted)} more counted as a single reference each"
             )
         return facts
 
@@ -668,9 +759,9 @@ class JvmSourceAnalyser(BaseAnalyser):
     def _invoke_javap_safe(
         self,
         jar_path: Path,
-        class_name: str,
+        class_name: str | Sequence[str],
     ) -> str | None:
-        """Invoke ``javap -public`` for ``class_name`` using ``jar_path``.
+        """Invoke ``javap -package`` for ``class_name`` using ``jar_path``.
 
         Returns ``None`` when:
           * class name is not a valid Java identifier (SEC-NEW-09),
@@ -681,14 +772,33 @@ class JvmSourceAnalyser(BaseAnalyser):
         constructed from validated strings only. No string interpolation
         into a shell command line.
         """
-        if not _is_valid_java_identifier(class_name):
+        # Accepts one class name or many. Batching matters: javap pays
+        # JVM startup per invocation, so enumerating a JAR's classes one
+        # process at a time is untenable. A single string is still the
+        # common case and is normalised here rather than at three call
+        # sites.
+        names = [class_name] if isinstance(class_name, str) else list(class_name)
+        # SEC-NEW-09 — every name is validated before it reaches argv.
+        # Names derived from archive entries are attacker-controlled, so
+        # one bad entry must not turn into a javap option or a path.
+        if not names or not all(_is_valid_java_identifier(n) for n in names):
             return None
         javap = self._resolve_javap_binary()
         if javap is None:
             return None
         try:
             completed = subprocess.run(  # noqa: S603 — shell=False + validated argv
-                [javap, "-public", "-classpath", str(jar_path), class_name],
+                # ``-package`` = public + protected + package-private.
+                # ``-public`` hid the entire protected surface, and a
+                # protected member removed between two versions raises
+                # NoSuchMethodError for a subclass exactly as a public one
+                # does — subclassing library base classes is the idiomatic
+                # way to use Jackson, Netty, Jetty and SnakeYAML, which is
+                # precisely where this bit. Private members stay excluded:
+                # nothing outside the class can reference them, so their
+                # removal is not a linkage risk and including them would
+                # only add drift noise.
+                [javap, "-package", "-classpath", str(jar_path), *names],
                 capture_output=True,
                 timeout=_JAVAP_TIMEOUT_SEC,
                 shell=False,

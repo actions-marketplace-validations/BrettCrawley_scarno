@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scarno"
-version = "1.0.4"
+version = "1.1.0"
 description = "Smart dependency pruner for Python, Java, JavaScript, Go, C#, and CSS projects"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -76,6 +76,8 @@ dev = [
     "pip-audit>=2.7",
     "types-setuptools>=70.0",
     "types-PyYAML>=6.0",
+    "jsonschema>=4.18",
+    "rfc3986-validator>=0.1.1",
 ]
 
 [tool.hatch.build.targets.wheel]

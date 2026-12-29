@@ -38,7 +38,13 @@ Parent / BOM POM resolution tiers (FR-131, FR-132, FR-133):
      (SEC-NEW-27 — GAV validated, path confined to repo root).
   3. ``mvn dependency:get`` CLI fallback — downloads the POM into the
      local cache, then re-reads via tier 2 (SEC-NEW-28 — binary
-     resolution confined to ``$MAVEN_HOME``).
+     resolution confined to ``$MAVEN_HOME``). This tier makes an
+     outbound network request for coordinates read out of the
+     analysed project's own ``pom.xml``, so it is gated on the
+     ``--allow-remote-fetch`` capability exactly like the REQ-24
+     fetcher tier — see
+     :meth:`MavenPomResolver._locate_or_fetch_pom`. Without the flag
+     the resolver performs zero network calls.
 
 Each tier degrades gracefully: missing cache → skip; missing ``mvn``
 binary → skip; invalid GAV → skip with error.
@@ -50,7 +56,10 @@ import re
 import shutil
 import subprocess  # noqa: S404 — wrapped with strict argv validation
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -67,6 +76,7 @@ from scarno.security import (
     PathEscapeError,
     resolve_and_confine,
     sanitise_declared_version,
+    sanitise_token,
 )
 
 _MAVEN_NS = "{http://maven.apache.org/POM/4.0.0}"
@@ -198,13 +208,37 @@ def _resolve_mvn_binary() -> str | None:
 
 
 def _fetch_pom_via_maven(
-    coords: tuple[str, str, str], errors: list[str]
+    coords: tuple[str, str, str],
+    errors: list[str],
+    *,
+    allow_remote_fetch: bool,
 ) -> Path | None:
-    """Tier 2: download a POM via ``mvn dependency:get`` (FR-132).
+    """Maven CLI tier: download a POM via ``mvn dependency:get`` (FR-132).
+
+    ``mvn dependency:get`` opens outbound connections to whatever
+    repositories the operator's Maven installation resolves (Maven
+    Central by default, or the mirrors named in ``~/.m2/settings.xml``)
+    and writes what it downloads into the operator's real
+    ``~/.m2/repository`` — not the quarantined REQ-24 cache. The
+    coordinates driving it come out of the analysed, possibly hostile,
+    project, so this is network egress in exactly the sense REQ-24's
+    capability gate exists to cover: it is permitted ONLY when the
+    operator passed ``--allow-remote-fetch`` (FR-260 / SEC-NEW-72).
+
+    ``allow_remote_fetch`` is keyword-only and has NO default, so a
+    future call site cannot re-open this egress path by omission —
+    every caller must state the operator's consent explicitly. The
+    caller-side gate in :meth:`MavenPomResolver._locate_or_fetch_pom`
+    returns before reaching here; this check is what keeps the
+    guarantee if that call site is ever bypassed.
 
     On success the POM lands in ``~/.m2/repository`` and is re-read
     through :func:`_locate_pom_in_local_cache`.
     """
+    if not allow_remote_fetch:
+        # Fail closed: no binary resolution, no spawn, no packets.
+        # UC-081 — the default run completes with zero outbound traffic.
+        return None
     if not _validate_gav(coords):
         return None
     mvn = _resolve_mvn_binary()
@@ -475,6 +509,11 @@ class MavenPomResolver(BaseAnalyser):
     fetcher: object = None  # RemoteArtifactFetcher; typed loosely to
     # avoid an import cycle into the indexing package at module load.
     endpoints: list[Any] = []  # list[IndexEndpoint]
+    # One-shot report-channel notices. Class-level defaults; the
+    # emitters assign to the *instance*, so each analysis run discloses
+    # once and no state leaks between resolvers.
+    _mvn_disclosure_emitted: bool = False
+    _mvn_gate_notice_emitted: bool = False
 
     def supports(self, project_path: str) -> bool:
         root = Path(project_path)
@@ -496,13 +535,20 @@ class MavenPomResolver(BaseAnalyser):
            indexes (Option 2 — when ``self.fetcher`` is wired).
         3. ``mvn dependency:get`` CLI fallback
            (:func:`_fetch_pom_via_maven`) — legacy tier, requires mvn
-           on PATH; used only when (1) and (2) miss.
+           on PATH AND ``--allow-remote-fetch``; used only when (1)
+           and (2) miss.
 
         Order matters: (2) is preferred over (3) because it goes through
         ``SafeHttpsClient`` (HTTPS-only, SSRF-guarded, audit-logged) and
         never spawns a subprocess. (3) stays available so installations
         without REQ-24 indexes configured still resolve POMs the way
-        they always did.
+        they always did — but only under the same network capability.
+
+        Both (2) and (3) are network tiers driven by coordinates read
+        out of the analysed project's untrusted ``pom.xml``. Neither
+        may run unless the operator opted in with
+        ``--allow-remote-fetch``: with the flag off, analysis makes
+        zero outbound calls, which is the documented contract.
         """
         # Tier 1.
         cached = _locate_pom_in_local_cache(coords, errors)
@@ -533,8 +579,70 @@ class MavenPomResolver(BaseAnalyser):
                     f"{coords[0]}:{coords[1]}: {exc!s}"
                 )
 
-        # Tier 3 — Maven CLI fallback (existing behaviour).
-        return _fetch_pom_via_maven(coords, errors)
+        # Tier 3 — Maven CLI fallback. ``mvn dependency:get`` performs
+        # outbound requests from a subprocess (bypassing
+        # ``SafeHttpsClient`` entirely) and writes what it downloads
+        # into the operator's real ~/.m2/repository, driven by
+        # coordinates taken from the analysed — possibly hostile —
+        # project. It is therefore gated on the same argv-only
+        # ``--allow-remote-fetch`` consent as tier 2, so that a run
+        # without the flag completes with zero outbound packets
+        # (REQ-24 UC-081; README "zero network calls happen").
+        if not self.allow_remote_fetch:
+            self._note_mvn_tier_gated(errors)
+            return None
+        # FR-263 — disclose on the persistent report channel BEFORE the
+        # first spawn, exactly as RemoteArtifactFetcher does before its
+        # first request.
+        self._disclose_mvn_cli_fetch(errors)
+        return _fetch_pom_via_maven(
+            coords, errors, allow_remote_fetch=self.allow_remote_fetch,
+        )
+
+    def _note_mvn_tier_gated(self, errors: list[str]) -> None:
+        """One-shot note explaining why a cache-miss POM was not fetched.
+
+        UC-081 — with the capability gate closed, cache misses surface
+        as sanitised warnings rather than silently triggering a
+        subprocess that talks to the network.
+        """
+        if self._mvn_gate_notice_emitted:
+            return
+        self._mvn_gate_notice_emitted = True
+        errors.append(
+            "req24-fetch: POM(s) missing from ~/.m2/repository were NOT "
+            "fetched — the Maven CLI tier (`mvn dependency:get`) makes "
+            "outbound network requests and writes into ~/.m2/repository, "
+            "so it is gated on --allow-remote-fetch (which itself "
+            "requires --deep-inspection). No mvn fetch was attempted; "
+            "unresolved POMs are skipped."
+        )
+
+    def _disclose_mvn_cli_fetch(self, errors: list[str]) -> None:
+        """FR-263 pre-fetch disclosure for the Maven CLI tier.
+
+        Emitted ONCE into the persistent report channel before the
+        first ``mvn`` spawn, mirroring the disclosure
+        :class:`RemoteArtifactFetcher` emits before its first request —
+        and naming the two ways this tier is weaker: it does not pass
+        through ``SafeHttpsClient``, and it populates the operator's
+        real ``~/.m2/repository`` instead of the quarantined cache.
+        """
+        if self._mvn_disclosure_emitted:
+            return
+        self._mvn_disclosure_emitted = True
+        errors.append(
+            "req24-fetch: REMOTE FETCH ENABLED — about to spawn "
+            "`mvn dependency:get` for POM coordinates read out of the "
+            "analysed project. Maven contacts whatever repositories your "
+            "installation resolves (Maven Central by default, or the "
+            "mirrors named in ~/.m2/settings.xml); your machine's IP "
+            "address will be visible to those hosts, and every artefact "
+            "Maven downloads is written into your real ~/.m2/repository, "
+            "NOT the quarantined REQ-24 cache. This tier does not pass "
+            "through SafeHttpsClient, so its SSRF, pinned-IP, redirect "
+            "and size-cap defences do not apply to it."
+        )
 
     def analyse(self, project_path: str) -> AnalysisResult:
         root = Path(project_path).resolve(strict=False)
@@ -899,18 +1007,36 @@ class MavenPomResolver(BaseAnalyser):
                 )
 
         for module in target.modules:
-            submodule_dir = (resolved_pom.parent / module).resolve()
+            # The <module> text is attacker-controlled. Confine it BEFORE
+            # touching the filesystem: joining and resolving it first and
+            # only confining inside the recursive call still lets an
+            # adversarial POM stat an arbitrary absolute path on the
+            # operator's host and read the outcome out of the report
+            # (existence oracle). The confinement in the recursive call
+            # is kept as defence in depth.
+            module_token = sanitise_token(module)
+            try:
+                submodule_dir = resolve_and_confine(
+                    resolved_pom.parent / module, project_root
+                )
+            except PathEscapeError:
+                # Echo only the sanitised <module> token — the resolved
+                # out-of-root path must not reach the report, and the
+                # message must not vary with whether that path exists.
+                errors.append(
+                    f"Module '{module_token}' resolves outside the project "
+                    f"root; skipped"
+                )
+                continue
             submodule_pom = submodule_dir / "pom.xml"
             if submodule_pom == resolved_pom:
                 errors.append(
-                    f"Module cycle detected: <module>{module}</module> points "
-                    f"to the parent POM itself"
+                    f"Module cycle detected: <module>{module_token}</module> "
+                    f"points to the parent POM itself"
                 )
                 continue
             if not submodule_pom.exists():
-                errors.append(
-                    f"Module '{module}' has no pom.xml at {submodule_pom}"
-                )
+                errors.append(f"Module '{module_token}' has no pom.xml")
                 continue
             self._resolve_module(
                 submodule_pom,
@@ -1078,13 +1204,50 @@ class MavenPomResolver(BaseAnalyser):
                     f"({parent_sandbox}); blocked"
                 )
                 return None
+            # The name check judges the path as the PROJECT lays it out,
+            # never the symlink's target: a monorepo that links
+            # ``pom.xml`` to ``../shared/parent-pom.xml`` is a benign
+            # layout, and resolving first would reject it.
             if candidate.name != "pom.xml":
                 errors.append(
                     f"Parent POM not found for {data.artifact_id}: {label} — "
                     f"relativePath '{relative}' does not point to a pom.xml"
                 )
                 return None
-            if candidate.exists():
+            # Regular files only. ``exists()`` is true for a FIFO named
+            # ``pom.xml``, and parsing one blocks forever with no writer,
+            # so an in-tree FIFO hung the whole analysis. A directory or
+            # device node is no more parseable. A dangling symlink is
+            # false here just as it was for ``exists()``, so it stays a
+            # miss and keeps falling through.
+            if candidate.is_file():
+                # SEC-002 — confining the DIRECTORY is not enough. The
+                # resolve() above ran before ``pom.xml`` was appended, so
+                # a pom.xml sitting inside a legitimately-confined
+                # directory may itself be a symlink out of the tree; its
+                # contents would then be parsed and echoed back as
+                # dependency coordinates. Confine the final target too.
+                #
+                # ``candidate.exists()`` already followed the link, so a
+                # dangling one never reaches here — it stays a miss that
+                # falls through to the cache and fetch tiers, rather than
+                # becoming a blocked escape.
+                try:
+                    resolve_and_confine(candidate, parent_sandbox)
+                except PathEscapeError:
+                    errors.append(
+                        f"Parent POM for {data.artifact_id}: {label} — "
+                        f"relativePath '{relative}' resolves outside the "
+                        f"project sandbox; blocked"
+                    )
+                    return None
+                # Return the PRE-resolution path. The caller anchors the
+                # grandparent's own <relativePath> on this file's parent
+                # directory, and for a symlinked parent that anchor is
+                # the link's directory, not the target's — returning the
+                # resolved path would silently change which grandparent
+                # a legitimate project inherits from. Reading it is safe
+                # because the target was just proven to be in-tree.
                 return candidate
 
         # Filesystem missed (or skipped) — fall through to local cache
@@ -1143,6 +1306,33 @@ def _warn_path_fallback_once(binary_name: str) -> None:
     )
 
 
+@contextmanager
+def _neutral_mvn_working_dir() -> Iterator[str]:
+    """Yield a private, empty scratch directory to spawn ``mvn`` from.
+
+    Maven's launcher reads its configuration from the directory it is
+    started in — ``.mvn/jvm.config`` (folded into the JVM command line,
+    so ``-javaagent:`` there executes attacker code before any goal
+    runs), ``.mvn/maven.config``, ``.mvn/extensions.xml``, and the
+    local ``pom.xml`` (``<build><extensions>`` + ``<repositories>``).
+    The analysed project is untrusted input, so inheriting Scarno's own
+    working directory — which is the analysed repository for ``scarno .``
+    and for the GitHub Action — would hand that repository code
+    execution as the scanning user.
+
+    The scratch directory also holds an empty ``.mvn`` marker: Maven
+    resolves its project base directory by walking *up* from the
+    working directory to the nearest ancestor containing ``.mvn``, and
+    the marker stops that walk inside a directory we own rather than
+    letting it reach one we do not control.
+
+    The directory is removed when the context exits.
+    """
+    with tempfile.TemporaryDirectory(prefix="scarno-mvn-") as scratch:
+        (Path(scratch) / ".mvn").mkdir()
+        yield scratch
+
+
 def _invoke_mvn_safe(
     argv_tail: list[str], *, timeout_s: float = _MVN_TIMEOUT_SEC
 ) -> "subprocess.CompletedProcess[str] | None":
@@ -1153,6 +1343,10 @@ def _invoke_mvn_safe(
     profile names, arbitrary ``-D`` system properties) are rejected
     before spawn. Returns the :class:`subprocess.CompletedProcess` or
     ``None`` on binary-missing / timeout / OS error.
+
+    ``mvn`` is always spawned from a private scratch directory, never
+    from Scarno's own working directory — see
+    :func:`_neutral_mvn_working_dir`.
     """
     for tok in argv_tail:
         if not any(
@@ -1178,11 +1372,13 @@ def _invoke_mvn_safe(
             BinaryNotConfinedError,
             safe_subprocess_run,
         )
-        return safe_subprocess_run(
-            [mvn, *argv_tail],
-            timeout_s=timeout_s,
-            binary_root=binary_root,
-        )
+        with _neutral_mvn_working_dir() as scratch_dir:
+            return safe_subprocess_run(
+                [mvn, *argv_tail],
+                timeout_s=timeout_s,
+                binary_root=binary_root,
+                cwd=scratch_dir,
+            )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return None
     except BinaryNotConfinedError:

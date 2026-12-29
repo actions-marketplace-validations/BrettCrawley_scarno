@@ -82,8 +82,8 @@ SECURITY_REQUIREMENTS: frozenset[str] = frozenset(
         "SEC-NEW-46",  # core/classifier.py centralisation; every analyser routes through it
         "SEC-NEW-47",  # Dependency __post_init__ + classifier mutex assertion (pin_override XOR manifest_redundant)
         "SEC-NEW-50",  # ThreadPoolExecutor worker cap min(8, cpu_count or 1) (partial — full at PR-4)
-        "SEC-NEW-52",  # MAVEN_HOME / GRADLE_HOME mandatory verification when set; verbose PATH-fallback warning
-        "SEC-NEW-55",  # mvn / gradle argv allowlist — REQ-20 fixed-argv contract (T-Phase9-04 closure)
+        "SEC-NEW-52",  # MAVEN_HOME mandatory verification when set; verbose PATH-fallback warning (Gradle half withdrawn, issue #1)
+        "SEC-NEW-55",  # mvn argv allowlist — REQ-20 fixed-argv contract (T-Phase9-04 closure; Gradle half withdrawn, issue #1)
         "SEC-NEW-57",  # Pin-detector registry symmetric coverage test
         "SEC-NEW-58",  # Subprocess-call-site AST scan — only safe_subprocess_run permitted
         # REQ-21 — Maven pinning detection (PR-3)
@@ -116,6 +116,8 @@ SECURITY_REQUIREMENTS: frozenset[str] = frozenset(
         "SEC-NEW-72",  # --allow-remote-fetch is argv-only (mirrors SEC-NEW-56)
         "SEC-NEW-73",  # Decompression-bomb caps when reading fetched JARs
         "SEC-NEW-74",  # --integrity-cross-check retries once after jittered backoff before declaring mismatch
+        "SEC-NEW-78",  # security rules never honour .gitignore or by-name exclusions; installed environments pruned by structure (F23)
+        "SEC-NEW-79",  # operator --exclude globs: argv only, validated like --test-paths, applied to every set incl. rules
     }
 )
 
@@ -169,6 +171,7 @@ PRIVACY_REQUIREMENTS: frozenset[str] = frozenset(
         "PRV-005",  # Off-machine disclosure: minimisation gate superseded by mandatory pre-fetch disclosure + LIMITATIONS.md (REQ-24 Option 2)
         "PRV-006",  # Disclosure line names IP exposure explicitly
         "PRV-007",  # Operator-facing docs explain project-fingerprinting risk (PT-005)
+        "PRV-008",  # gitignore / environment audit lines and the UNCERTAIN reason are fixed literals plus counts, no paths
     }
 )
 
@@ -390,6 +393,21 @@ FUNCTIONAL_REQUIREMENTS: frozenset[str] = frozenset(
         "FR-267",  # provenance="remote" not escalated by --fail-on-severity by default; --fail-on-remote-severity opt-in
         # REQ-3 — Python entry-point enumeration (PEP 562 lazy loading)
         "FR-271",  # Module-level __getattr__ (PEP 562): surface used lazy symbols; diagnose unenumerable unused surface
+        # REQ-22 — overload-aware ABI diff (SCARNO-BUG-signature-diff)
+        "FR-272",  # signature_diff matches at descriptor granularity; a deleted overload of a surviving member is reported
+        "FR-273",  # signature_diff output is invariant under PYTHONHASHSEED
+        "FR-274",  # ABI findings name the overload (descriptor in message) and sort totally
+        # REQ-22 — non-private ABI surface (SCARNO-BUG-protected-members)
+        "FR-275",  # javap extraction runs at -package: public + protected + package-private
+        "FR-276",  # parser covers every access level, constructors, and throws clauses
+        "FR-277",  # method return type is recorded and compared; a return-type-only change is CHANGED
+        # gitignore-consistent-discovery plan
+        "FR-278",  # --gitignore classification mode: uncertain (default) / include / exclude; --no-gitignore = include
+        "FR-279",  # shared discovery: tracked / ignored / rule-only sets, structural environment pruning, confinement
+        # SARIF accepted by GitHub Code Scanning
+        "FR-280",  # SARIF validates against the 2.1.0 schema and every result has a physicalLocation
+        "FR-281",  # --sarif-path-prefix makes SARIF / annotation paths repository-relative; the action derives it from `path`
+        "FR-282",  # action Code Scanning category: `scarno` at the root, `scarno/<dir>` for a subdirectory, `category` input overrides
         # COMP-005 — REQ-24 GDPR compliance touchpoint (consent gate + disclosure)
         "COMP-005",  # GDPR — operator IP disclosure to index hosts; consent via --allow-remote-fetch + PUC-006/008
     }

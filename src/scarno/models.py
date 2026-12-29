@@ -181,9 +181,12 @@ class JavaSignature:
 
     Frozen + hashable so cross-version diffing reduces to set
     operations on (fqcn, member_kind, member_name, descriptor) tuples.
-    Modifiers are tracked separately because they shouldn't affect
-    "is this the same symbol" identity but DO contribute to the
-    signature_diff CHANGED set when modifiers shift.
+    ``descriptor`` is part of that key: overloads share the other
+    three fields, so matching on member identity alone loses every
+    deleted overload of a member that survives under a different
+    parameter list (FR-272). Modifiers are tracked separately because
+    they shouldn't affect "is this the same symbol" identity but DO
+    contribute to the signature_diff CHANGED set when modifiers shift.
     """
 
     fqcn: str
@@ -191,6 +194,20 @@ class JavaSignature:
     member_name: str
     descriptor: str
     modifiers: frozenset[str]
+    # A method's return type, or None for constructors and fields (a
+    # field's type is already its descriptor).
+    #
+    # Deliberately NOT folded into ``descriptor``. Changing a return type
+    # is binary-incompatible — a caller's compiled invokevirtual names
+    # ``owner.name:(args)returnType`` — so it must be compared; but
+    # making it part of the descriptor would split covariant overrides
+    # into separate members, and javap emits the compiler-generated
+    # bridge alongside the real method (``StringBuilder append(int)``
+    # beside ``AbstractStringBuilder append(int)``). Those would then
+    # churn as added/removed on any hierarchy change. As a separate
+    # field it takes part in the CHANGED comparison while leaving
+    # identity and descriptor grouping alone.
+    return_type: str | None = None
 
 
 @dataclass
@@ -309,6 +326,19 @@ class Finding:
     remediation: str
     package_hint: str | None = None
     suppressed: bool = False
+    # Where the suppression came from, when ``suppressed`` is set.
+    # ``"inline"`` — a ``# scarno: allow`` comment on the offending line.
+    # ``"config"`` — ``[tool.scarno.findings]`` in the analysed project's
+    # pyproject.toml.
+    #
+    # BOTH are read out of the tree under analysis, so when that tree is
+    # untrusted — a pull request, a repository being scanned for the
+    # first time — both are attacker-controlled. The distinction is
+    # recorded for the report, never to decide whether a suppression can
+    # be trusted: treating "config" as the operator's own intent is what
+    # makes an --fail-on-suppressed gate bypassable by adding four lines
+    # to the same pull request it is meant to police.
+    suppressed_by: str | None = None
     # REQ-24 / FR-265 — provenance of the artefact that produced this
     # finding. ``"local"`` (default) for findings derived purely from
     # in-tree source / pre-existing cache reads — the pre-REQ-24
